@@ -1,0 +1,569 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include <LiquidCrystal_I2C.h>
+#include <Wire.h>
+#include <MPU6050.h>
+#include <Servo.h>
+#include <Keypad.h>
+
+// Pin tanımlamaları
+const int kirmiziLED = 2;
+const int yesilLED = 3;
+const int buzzer = 4;
+const int RST_PIN = 9;
+const int SS_PIN = 10;
+const int SERVO_PIN = 5;
+
+// Keypad pin tanımlamaları (4x3)
+const byte SATIRLAR = 4;
+const byte SUTUNLAR = 3;
+byte satirPinleri[SATIRLAR] = {8, 7, 6, A0}; // satır pinleri
+byte sutunPinleri[SUTUNLAR] = {A1, A2, A3}; // sütun pinleri
+
+// Keypad tuş haritası (4x3)
+char tuslar[SATIRLAR][SUTUNLAR] = {
+  {'1','2','3'},
+  {'4','5','6'},
+  {'7','8','9'},
+  {'*','0','#'}
+};
+
+// Nesneler
+MFRC522 rfid(SS_PIN, RST_PIN);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+MPU6050 mpu;
+Servo servoMotor;
+Keypad keypad = Keypad(makeKeymap(tuslar), satirPinleri, sutunPinleri, SATIRLAR, SUTUNLAR);
+
+// Yetkili kart UID'si
+byte yetkiliKart[4] = {0x23, 0x16, 0x23, 0x2A};
+
+// Keypad değişkenleri
+const String DOGRU_SIFRE = "1717";
+String girilenSifre = "";
+bool sifreModuAktif = false;
+unsigned long sifreBaslamaZamani = 0;
+const unsigned long SIFRE_TIMEOUT = 15000; // 15 saniye
+
+// MPU6050 değişkenleri
+int16_t ax, ay, az;
+int16_t gx, gy, gz;
+int16_t oncekiAx = 0, oncekiAy = 0, oncekiAz = 0;
+bool hareketAlgilandi = false;
+unsigned long sonHareketZamani = 0;
+const int HAREKET_ESIGI = 10000;
+const int ALARM_SURESI = 3000;
+
+// Servo değişkenleri
+int servoBaslangicAci = 0;
+int servoAcikAci = 90;
+bool servoAcik = false;
+
+// Zaman gösterimi değişkenleri
+unsigned long sonZamanGuncelleme = 0;
+unsigned long sistemBaslamaZamani = 0;
+
+// Nota frekansları - Neşeli giriş melodisi için
+#define NOTE_C5  523
+#define NOTE_E5  659
+#define NOTE_G5  784
+#define NOTE_C6  1047
+
+// Kısa ve neşeli giriş melodisi (Do-Mi-Sol-Do yüksek)
+const int melody[] = {
+  NOTE_C5, NOTE_E5, NOTE_G5, NOTE_C6
+};
+
+const int durations[] = {
+  8, 8, 8, 4  // Hızlı-hızlı-hızlı-uzun
+};
+
+void setup() {
+  // Pin modları
+  pinMode(kirmiziLED, OUTPUT);
+  pinMode(yesilLED, OUTPUT);
+  pinMode(buzzer, OUTPUT);
+  
+  // Servo motor başlatma
+  servoMotor.attach(SERVO_PIN);
+  servoMotor.write(servoBaslangicAci);
+  delay(500);
+  
+  // İletişim başlatma
+  Serial.begin(9600);
+  SPI.begin();
+  Wire.begin();
+  rfid.PCD_Init();
+  
+  // Sistem başlama zamanını kaydet
+  sistemBaslamaZamani = millis();
+  
+  // MPU6050 başlatma
+  mpu.initialize();
+  if (mpu.testConnection()) {
+    Serial.println("MPU6050 bağlantısı başarılı!");
+  } else {
+    Serial.println("MPU6050 bağlantı hatası!");
+  }
+  
+  // LCD başlatma
+  lcd.init();
+  lcd.backlight();
+  
+  // Başlangıç mesajları
+  Serial.println("=== GUVENLIK SISTEMI + SERVO + KEYPAD ===");
+  Serial.println("RFID + Hareket + Servo + Keypad Aktif");
+  
+  // LCD başlangıç
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("GUVENLIK SISTEMI");
+  lcd.setCursor(3, 1);
+  lcd.print("HAZIR");
+  delay(2000);
+  
+  // İlk MPU6050 okuması
+  mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+  oncekiAx = ax;
+  oncekiAy = ay;
+  oncekiAz = az;
+  
+  Serial.println("Servo motor başlangıç pozisyonunda (0 derece - kapalı)");
+  Serial.println("Keypad aktif - * tuşu ile şifre modu");
+  Serial.println("Sistem zamanı millis() kullanılarak takip ediliyor");
+  
+  // Başlangıç hoşgeldin mesajı
+  hosgeldinMesaji();
+  delay(1000);
+}
+
+void loop() {
+  // Keypad kontrolü - EN ÖNCELİKLİ
+  keypadKontrol();
+  
+  // Şifre timeout kontrolü
+  if (sifreModuAktif && (millis() - sifreBaslamaZamani > SIFRE_TIMEOUT)) {
+    sifreModuIptal();
+  }
+  
+  // Hareket kontrolü
+  hareketKontrol();
+  
+  // Eğer alarm aktifse
+  if (hareketAlgilandi && (millis() - sonHareketZamani < ALARM_SURESI)) {
+    guvenlikAlarm();
+    return;
+  }
+  
+  // Zaman gösterimi (şifre modu aktif değilse)
+  if (!sifreModuAktif && (millis() - sonZamanGuncelleme > 2000)) {
+    zamanGoster();
+    sonZamanGuncelleme = millis();
+  }
+  
+  // RFID kart kontrolü (şifre modu aktif değilse)
+  if (!sifreModuAktif) {
+    rfidKontrol();
+  }
+}
+
+void hosgeldinMesaji() {
+  lcd.clear();
+  lcd.setCursor(2, 0);
+  lcd.print("HOSGELDINIZ");
+  lcd.setCursor(0, 1);
+  lcd.print("*:Sifre Kart:OK");
+}
+
+void keypadKontrol() {
+  char tusBas = keypad.getKey();
+  
+  if (tusBas) {
+    Serial.print("Tus basildi: ");
+    Serial.println(tusBas);
+    
+    // Kısa bip sesi
+    tone(buzzer, 800, 50);
+    delay(50);
+    noTone(buzzer);
+    
+    if (tusBas == '*' && !sifreModuAktif) {
+      // Şifre modunu aktif et
+      sifreModuBaslat();
+    }
+    else if (sifreModuAktif) {
+      if (tusBas == '#') {
+        // Şifreyi kontrol et
+        sifreKontrolEt();
+      }
+      else if (tusBas == '*') {
+        // Şifre modunu iptal et
+        sifreModuIptal();
+      }
+      else if ((tusBas >= '0' && tusBas <= '9') && girilenSifre.length() < 8) {
+        // Sadece rakam kabul et
+        girilenSifre += tusBas;
+        sifreyiGoster();
+      }
+    }
+  }
+}
+
+void sifreModuBaslat() {
+  sifreModuAktif = true;
+  girilenSifre = "";
+  sifreBaslamaZamani = millis();
+  
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("SIFRE GIRINIZ:");
+  lcd.setCursor(0, 1);
+  lcd.print("____  #:OK *:CIK");
+  
+  Serial.println("Sifre modu aktif");
+}
+
+void sifreyiGoster() {
+  lcd.setCursor(0, 1);
+  lcd.print("                "); // Satır temizle
+  lcd.setCursor(0, 1);
+  
+  // Şifreyi * ile göster
+  for (int i = 0; i < girilenSifre.length(); i++) {
+    lcd.print('*');
+  }
+  
+  // Boş yerleri _ ile göster
+  for (int i = girilenSifre.length(); i < 4; i++) {
+    lcd.print('_');
+  }
+  
+  lcd.print("  #:OK *:CIK");
+}
+
+void sifreKontrolEt() {
+  if (girilenSifre == DOGRU_SIFRE) {
+    Serial.println("SIFRE DOGRU - ERISIM IZNI");
+    sifreModuAktif = false;
+    yetkiliGiris();
+    delay(1000);
+    hosgeldinMesaji();
+  } else {
+    Serial.println("SIFRE YANLIS - ERISIM RED");
+    sifreModuAktif = false;
+    yetkisizGiris();
+    delay(1000);
+    hosgeldinMesaji();
+  }
+  girilenSifre = "";
+}
+
+void sifreModuIptal() {
+  sifreModuAktif = false;
+  girilenSifre = "";
+  
+  lcd.clear();
+  lcd.setCursor(3, 0);
+  lcd.print("IPTAL EDILDI");
+  delay(1500);
+  hosgeldinMesaji();
+  
+  Serial.println("Sifre modu iptal edildi");
+}
+
+void rfidKontrol() {
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial()) return;
+  
+  // Kart okundu
+  lcd.clear();
+  lcd.setCursor(2, 0);
+  lcd.print("KART OKUNDU");
+  lcd.setCursor(3, 1);
+  lcd.print("KONTROL...");
+  delay(1000);
+  
+  // UID yazdır
+  Serial.print("Okunan UID: ");
+  for (int i = 0; i < rfid.uid.size; i++) {
+    Serial.print(rfid.uid.uidByte[i] < 0x10 ? "0" : "");
+    Serial.print(rfid.uid.uidByte[i], HEX);
+    Serial.print(" ");
+  }
+  Serial.println();
+  
+  // Kart kontrolü
+  if (kartKontrol()) {
+    Serial.println("YETKILI KART - ERISIM IZNI");
+    yetkiliGiris();
+  } else {
+    Serial.println("YETKISIZ KART - ERISIM RED");
+    yetkisizGiris();
+  }
+  
+  // RFID temizle
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+  delay(1000);
+  hosgeldinMesaji();
+}
+
+void zamanGoster() {
+  lcd.clear();
+  
+  // Millis() tabanlı zaman hesapla
+  unsigned long gecenSure = millis() - sistemBaslamaZamani;
+  unsigned long saniye = gecenSure / 1000;
+  unsigned long dakika = saniye / 60;
+  unsigned long saat = dakika / 60;
+  
+  saniye = saniye % 60;
+  dakika = dakika % 60;
+  saat = saat % 24;
+  
+  // İlk satır: Çalışma süresi
+  lcd.setCursor(0, 0);
+  lcd.print("CALISMA SURESI:");
+  
+  // İkinci satır: Saat + durum
+  lcd.setCursor(0, 1);
+  if (saat < 10) lcd.print("0");
+  lcd.print(saat);
+  lcd.print(":");
+  if (dakika < 10) lcd.print("0");
+  lcd.print(dakika);
+  lcd.print(":");
+  if (saniye < 10) lcd.print("0");
+  lcd.print(saniye);
+  
+  // Servo durumu göster
+  if (servoAcik) {
+    lcd.print(" ACIK");
+  } else {
+    lcd.print(" AKTIF");
+  }
+}
+
+void zamanliLog(String mesaj) {
+  // Millis() tabanlı zaman hesapla
+  unsigned long gecenSure = millis() - sistemBaslamaZamani;
+  unsigned long saniye = gecenSure / 1000;
+  unsigned long dakika = saniye / 60;
+  unsigned long saat = dakika / 60;
+  
+  saniye = saniye % 60;
+  dakika = dakika % 60;
+  saat = saat % 24;
+  
+  Serial.print("[");
+  if (saat < 10) Serial.print("0");
+  Serial.print(saat);
+  Serial.print(":");
+  if (dakika < 10) Serial.print("0");
+  Serial.print(dakika);
+  Serial.print(":");
+  if (saniye < 10) Serial.print("0");
+  Serial.print(saniye);
+  Serial.print("] ");
+  Serial.println(mesaj);
+}
+
+void hareketKontrol() {
+  mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+  
+  // Hareket farkını hesapla
+  int16_t deltaAx = abs(ax - oncekiAx);
+  int16_t deltaAy = abs(ay - oncekiAy);
+  int16_t deltaAz = abs(az - oncekiAz);
+  
+  // Toplam hareket
+  int16_t toplamHareket = deltaAx + deltaAy + deltaAz;
+  
+  // Hareket algılandı mı?
+  if (toplamHareket > HAREKET_ESIGI) {
+    if (!hareketAlgilandi) {
+      zamanliLog("!!! SISTEM ZORLANIYIR - GUVENLIK ALARMI !!!");
+      Serial.print("Hareket seviyesi: ");
+      Serial.println(toplamHareket);
+      hareketAlgilandi = true;
+      sonHareketZamani = millis();
+    }
+  }
+  
+  // Önceki değerleri güncelle
+  oncekiAx = ax;
+  oncekiAy = ay;
+  oncekiAz = az;
+  
+  // Alarm süresi bitti mi?
+  if (hareketAlgilandi && (millis() - sonHareketZamani > ALARM_SURESI)) {
+    hareketAlgilandi = false;
+    zamanliLog("Güvenlik alarmı sona erdi");
+  }
+}
+
+void guvenlikAlarm() {
+  // Kırmızı LED yanıp sönsün
+  digitalWrite(kirmiziLED, HIGH);
+  digitalWrite(yesilLED, LOW);
+  
+  // LCD alarm mesajı + zaman
+  lcd.clear();
+  lcd.setCursor(1, 0);
+  lcd.print("!!! ALARM !!!");
+  
+  // Millis() tabanlı zaman hesapla
+  unsigned long gecenSure = millis() - sistemBaslamaZamani;
+  unsigned long saniye = gecenSure / 1000;
+  unsigned long dakika = saniye / 60;
+  unsigned long saat = dakika / 60;
+  
+  saniye = saniye % 60;
+  dakika = dakika % 60;
+  saat = saat % 24;
+  
+  lcd.setCursor(0, 1);
+  if (saat < 10) lcd.print("0");
+  lcd.print(saat);
+  lcd.print(":");
+  if (dakika < 10) lcd.print("0");
+  lcd.print(dakika);
+  lcd.print(" ZORLANDI");
+  
+  // Alarm sesi
+  for (int i = 0; i < 5; i++) {
+    tone(buzzer, 800, 100);
+    delay(150);
+    tone(buzzer, 400, 100);
+    delay(150);
+  }
+  
+  // LED kapat
+  digitalWrite(kirmiziLED, LOW);
+  delay(200);
+}
+
+bool kartKontrol() {
+  for (int i = 0; i < 4; i++) {
+    if (rfid.uid.uidByte[i] != yetkiliKart[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void yetkiliGiris() {
+  // Zamanli log
+  zamanliLog("YETKILI GIRIS - ERISIM IZNI VERILDI");
+  
+  // Yeşil LED aç
+  digitalWrite(yesilLED, HIGH);
+  digitalWrite(kirmiziLED, LOW);
+  
+  // LCD başarı mesajı + zaman
+  lcd.clear();
+  lcd.setCursor(1, 0);
+  lcd.print("HOSGELDINIZ!");
+  
+  // Millis() tabanlı zaman hesapla
+  unsigned long gecenSure = millis() - sistemBaslamaZamani;
+  unsigned long saniye = gecenSure / 1000;
+  unsigned long dakika = saniye / 60;
+  unsigned long saat = dakika / 60;
+  
+  saniye = saniye % 60;
+  dakika = dakika % 60;
+  saat = saat % 24;
+  
+  lcd.setCursor(0, 1);
+  if (saat < 10) lcd.print("0");
+  lcd.print(saat);
+  lcd.print(":");
+  if (dakika < 10) lcd.print("0");
+  lcd.print(dakika);
+  lcd.print(" GIRIS OK");
+  
+  // Kısa ve neşeli giriş melodisi çal
+  int notaSayisi = sizeof(melody) / sizeof(melody[0]);
+  for (int i = 0; i < notaSayisi; i++) {
+    int notaSuresi = 1000 / durations[i];
+    tone(buzzer, melody[i], notaSuresi);
+    delay(notaSuresi * 1.1); // Daha hızlı çalma için katsayı düşürüldü
+    noTone(buzzer);
+  }
+  
+  // Servo motoru çalıştır - 90 derece döndür
+  Serial.println("Servo motor aktif - 90 derece dönüyor...");
+  servoMotor.write(servoAcikAci);
+  servoAcik = true;
+  
+  // LCD'yi güncelle
+  lcd.clear();
+  lcd.setCursor(3, 0);
+  lcd.print("KAPI ACIK");
+  lcd.setCursor(1, 1);
+  lcd.print("SERVO: 90 DEG");
+  
+  // 3 saniye açık tut
+  delay(3000);
+  
+  // Servo motoru kapalı pozisyona getir
+  Serial.println("Servo motor kapalı pozisyona dönüyor...");
+  servoMotor.write(servoBaslangicAci);
+  servoAcik = false;
+  
+  // LCD'yi güncelle
+  lcd.clear();
+  lcd.setCursor(2, 0);
+  lcd.print("KAPI KAPALI");
+  lcd.setCursor(2, 1);
+  lcd.print("SERVO: 0 DEG");
+  
+  // LED kapat
+  digitalWrite(yesilLED, LOW);
+  delay(2000);
+}
+
+void yetkisizGiris() {
+  // Zamanli log
+  zamanliLog("YETKISIZ GIRIS DENEMESI - ERISIM REDDEDILDI");
+  
+  // Kırmızı LED aç
+  digitalWrite(kirmiziLED, HIGH);
+  digitalWrite(yesilLED, LOW);
+  
+  // LCD hata mesajı + zaman
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("YETKISIZ GIRIS!");
+  
+  // Millis() tabanlı zaman hesapla
+  unsigned long gecenSure = millis() - sistemBaslamaZamani;
+  unsigned long saniye = gecenSure / 1000;
+  unsigned long dakika = saniye / 60;
+  unsigned long saat = dakika / 60;
+  
+  saniye = saniye % 60;
+  dakika = dakika % 60;
+  saat = saat % 24;
+  
+  lcd.setCursor(0, 1);
+  if (saat < 10) lcd.print("0");
+  lcd.print(saat);
+  lcd.print(":");
+  if (dakika < 10) lcd.print("0");
+  lcd.print(dakika);
+  lcd.print(" REDDEDILDI");
+  
+  // Uyarı sesi
+  for (int i = 0; i < 3; i++) {
+    tone(buzzer, 300, 200);
+    delay(400);
+    noTone(buzzer);
+    delay(200);
+  }
+  
+  // LED kapat
+  digitalWrite(kirmiziLED, LOW);
+  delay(3000);
+}
